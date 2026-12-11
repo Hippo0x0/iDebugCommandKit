@@ -548,7 +548,9 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
     return nil;
 }
 
-- (NSArray<UIWindow *> *)visibleWindowsInScene:(nullable UIWindowScene *)scene includeExcluded:(BOOL)includeExcluded {
+- (NSArray<UIWindow *> *)visibleWindowsInScene:(nullable UIWindowScene *)scene
+                               includeExcluded:(BOOL)includeExcluded
+                                 includeHidden:(BOOL)includeHidden {
     NSMutableArray<UIWindow *> *all = [NSMutableArray array];
     if (scene) {
         [all addObjectsFromArray:scene.windows];
@@ -561,7 +563,7 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
     }
     NSMutableArray<UIWindow *> *visible = [NSMutableArray array];
     for (UIWindow *w in all) {
-        if (w.hidden || w.alpha <= 0.01 || CGRectIsEmpty(w.bounds)) {
+        if ((!includeHidden && (w.hidden || w.alpha <= 0.01)) || CGRectIsEmpty(w.bounds)) {
             continue;
         }
         if (!includeExcluded && self.excludedWindow && self.excludedWindow(w)) {
@@ -575,6 +577,10 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
         return NSOrderedSame;
     }];
     return visible;
+}
+
+- (NSArray<UIWindow *> *)visibleWindowsInScene:(nullable UIWindowScene *)scene includeExcluded:(BOOL)includeExcluded {
+    return [self visibleWindowsInScene:scene includeExcluded:includeExcluded includeHidden:NO];
 }
 
 - (NSString *)visibleTextForView:(UIView *)view {
@@ -597,34 +603,60 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
     return @{@"x": @(r.origin.x), @"y": @(r.origin.y), @"width": @(r.size.width), @"height": @(r.size.height)};
 }
 
+- (NSDictionary *)pointDict:(CGPoint)p {
+    return @{@"x": @(p.x), @"y": @(p.y)};
+}
+
+- (CGPoint)scenePointForView:(UIView *)view window:(nullable UIWindow *)window {
+    if (!window) {
+        return CGPointMake(CGRectGetMidX(view.frame), CGRectGetMidY(view.frame));
+    }
+    CGRect rect = [view convertRect:view.bounds toView:window];
+    return CGPointMake(CGRectGetMinX(window.frame) + CGRectGetMidX(rect),
+                       CGRectGetMinY(window.frame) + CGRectGetMidY(rect));
+}
+
 - (NSDictionary *)viewSummary:(UIView *)view window:(nullable UIWindow *)window {
     CGRect frameInWin = window ? [view convertRect:view.bounds toView:window] : view.frame;
     NSMutableDictionary *d = [NSMutableDictionary dictionaryWithDictionary:@{
         @"type": NSStringFromClass(view.class) ?: @"",
-        @"frame": [self rectDict:frameInWin],
+        @"frame": [self rectDict:view.frame],
+        @"screenFrame": [self rectDict:frameInWin],
         @"hidden": @(view.hidden),
+        @"alpha": @(view.alpha),
+        @"userInteractionEnabled": @(view.userInteractionEnabled),
     }];
     if (view.accessibilityIdentifier.length) d[@"identifier"] = view.accessibilityIdentifier;
     if (view.accessibilityLabel.length) d[@"label"] = view.accessibilityLabel;
+    if (view.accessibilityValue.length) d[@"value"] = view.accessibilityValue;
     NSString *txt = [self visibleTextForView:view];
     if (txt.length) d[@"text"] = txt;
+    if ([view isKindOfClass:[UIControl class]]) d[@"actionable"] = @YES;
+    if ([view isKindOfClass:[UITextField class]] || [view isKindOfClass:[UITextView class]]) d[@"editable"] = @YES;
     return d;
 }
 
-- (NSDictionary *)serializeView:(UIView *)view window:(UIWindow *)window depth:(NSInteger)depth maxDepth:(NSInteger)maxDepth includeHidden:(BOOL)includeHidden {
+- (NSDictionary *)serializeView:(UIView *)view
+                         window:(UIWindow *)window
+                      indexPath:(NSString *)indexPath
+                          depth:(NSInteger)depth
+                       maxDepth:(NSInteger)maxDepth
+                  includeHidden:(BOOL)includeHidden {
     NSMutableDictionary *node = [[self viewSummary:view window:window] mutableCopy];
+    node[@"indexPath"] = indexPath;
+    NSMutableArray *children = [NSMutableArray array];
     if (depth < maxDepth) {
-        NSMutableArray *children = [NSMutableArray array];
-        for (UIView *sub in view.subviews) {
+        NSArray<UIView *> *subviews = view.subviews;
+        for (NSUInteger idx = 0; idx < subviews.count; idx++) {
+            UIView *sub = subviews[idx];
             if (!includeHidden && (sub.hidden || sub.alpha <= 0.01)) {
                 continue;
             }
-            [children addObject:[self serializeView:sub window:window depth:depth + 1 maxDepth:maxDepth includeHidden:includeHidden]];
-        }
-        if (children.count) {
-            node[@"children"] = children;
+            NSString *childPath = [NSString stringWithFormat:@"%@.%lu", indexPath, (unsigned long)idx];
+            [children addObject:[self serializeView:sub window:window indexPath:childPath depth:depth + 1 maxDepth:maxDepth includeHidden:includeHidden]];
         }
     }
+    node[@"children"] = children;
     return node;
 }
 
@@ -635,6 +667,36 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
     for (UIView *sub in view.subviews) {
         UIView *found = [self findFirstResponderInView:sub];
         if (found) return found;
+    }
+    return nil;
+}
+
+- (nullable UIView *)findEditableViewFrom:(nullable UIView *)view {
+    if (!view) return nil;
+    if ([view isKindOfClass:[UITextField class]] || [view isKindOfClass:[UITextView class]]) {
+        return view;
+    }
+    for (UIView *sub in view.subviews) {
+        UIView *found = [self findEditableViewFrom:sub];
+        if (found) return found;
+    }
+    return nil;
+}
+
+- (nullable UIView *)findViewWithIdentifier:(NSString *)identifier inWindows:(NSArray<UIWindow *> *)windows {
+    if (!identifier.length) return nil;
+    for (UIWindow *w in windows.reverseObjectEnumerator) {
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:w];
+        while (stack.count > 0) {
+            UIView *v = stack.lastObject;
+            [stack removeLastObject];
+            if ([v.accessibilityIdentifier isEqualToString:identifier]) {
+                return v;
+            }
+            for (UIView *sub in v.subviews) {
+                [stack addObject:sub];
+            }
+        }
     }
     return nil;
 }
@@ -662,6 +724,8 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
             UIView *v = stack.lastObject;
             [stack removeLastObject];
             if (v.hidden || v.alpha <= 0.01) continue;
+            CGRect frameInWin = [v convertRect:v.bounds toView:w];
+            if (!CGRectIntersectsRect(w.bounds, frameInWin)) continue;
             if (matchStr([self visibleTextForView:v], qText) &&
                 matchStr(v.accessibilityIdentifier, qId) &&
                 matchStr(v.accessibilityLabel, qLabel) &&
@@ -676,14 +740,22 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
     return nil;
 }
 
-- (nullable UIView *)hitViewAtParams:(NSDictionary *)params inScene:(nullable UIWindowScene *)scene windows:(NSArray<UIWindow *> *)windows {
+- (nullable UIView *)hitViewAtParams:(NSDictionary *)params
+                             inScene:(nullable UIWindowScene *)scene
+                             windows:(NSArray<UIWindow *> *)windows
+                       outScenePoint:(nullable CGPoint *)outScenePoint {
     if (![params[@"x"] isKindOfClass:[NSNumber class]] || ![params[@"y"] isKindOfClass:[NSNumber class]]) {
         return nil;
     }
     CGFloat scale = ([params[@"coordinateSpace"] isEqualToString:@"pixels"]) ? (scene ? scene.screen.scale : UIScreen.mainScreen.scale) : 1.0;
     CGPoint pt = CGPointMake([params[@"x"] doubleValue] / scale, [params[@"y"] doubleValue] / scale);
+    if (outScenePoint) {
+        *outScenePoint = pt;
+    }
     for (UIWindow *w in windows.reverseObjectEnumerator) {
-        UIView *hit = [w hitTest:pt withEvent:nil];
+        CGPoint winPt = CGPointMake(pt.x - CGRectGetMinX(w.frame), pt.y - CGRectGetMinY(w.frame));
+        if (!CGRectContainsPoint(w.bounds, winPt)) continue;
+        UIView *hit = [w hitTest:winPt withEvent:nil];
         if (hit) return hit;
     }
     return nil;
@@ -716,6 +788,7 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
             if (v.hidden || v.alpha <= 0.01) continue;
             if ([v isKindOfClass:[UIScrollView class]]) {
                 UIScrollView *sv = (UIScrollView *)v;
+                if (!sv.scrollEnabled) continue;
                 CGRect frameInWin = [sv convertRect:sv.bounds toView:w];
                 CGRect visible = CGRectIntersection(frameInWin, w.bounds);
                 if (!CGRectIsEmpty(visible)) {
@@ -740,48 +813,89 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
     return best;
 }
 
+- (NSUInteger)triggerRegisteredActionsOnControl:(UIControl *)control {
+    NSUInteger count = 0;
+    UIControlEvents events[] = {
+        UIControlEventTouchUpInside,
+        UIControlEventPrimaryActionTriggered,
+        UIControlEventValueChanged,
+    };
+    for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); i++) {
+        for (id target in control.allTargets) {
+            NSArray<NSString *> *actions = [control actionsForTarget:target forControlEvent:events[i]];
+            for (NSString *actionName in actions) {
+                SEL sel = NSSelectorFromString(actionName);
+                if (sel && [UIApplication.sharedApplication sendAction:sel to:target from:control forEvent:nil]) {
+                    count += 1;
+                }
+            }
+        }
+    }
+    return count;
+}
+
 #pragma mark - Built-in Commands
 
 - (NSDictionary *)handleViewTreeWithId:(nullable NSString *)reqId params:(NSDictionary *)params {
     UIWindowScene *scene = [self activeWindowScene];
-    NSArray<UIWindow *> *windows = [self visibleWindowsInScene:scene includeExcluded:NO];
+    BOOL includeHidden = [params[@"includeHidden"] boolValue];
+    NSArray<UIWindow *> *windows = [self visibleWindowsInScene:scene includeExcluded:NO includeHidden:includeHidden];
     if (windows.count == 0) {
         return [self errorResponseWithId:reqId code:@"view_tree_failed" message:@"No visible windows."];
     }
-    BOOL includeHidden = [params[@"includeHidden"] boolValue];
     NSInteger maxDepth = [params[@"maxDepth"] isKindOfClass:[NSNumber class]] ? [params[@"maxDepth"] integerValue] : 8;
     maxDepth = MAX(0, MIN(maxDepth, 32));
 
+    CGRect bounds = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
+    CGFloat scale = scene ? scene.screen.scale : UIScreen.mainScreen.scale;
+
     NSMutableArray *winNodes = [NSMutableArray array];
-    for (UIWindow *w in windows) {
-        [winNodes addObject:[self serializeView:w window:w depth:0 maxDepth:maxDepth includeHidden:includeHidden]];
+    for (NSUInteger idx = 0; idx < windows.count; idx++) {
+        UIWindow *w = windows[idx];
+        NSString *path = [NSString stringWithFormat:@"%lu", (unsigned long)idx];
+        [winNodes addObject:[self serializeView:w window:w indexPath:path depth:0 maxDepth:maxDepth includeHidden:includeHidden]];
     }
     return [self okResponseWithId:reqId payload:@{
+        @"screen": [self rectDict:bounds],
+        @"scale": @(scale),
         @"windowCount": @(winNodes.count),
         @"windows": winNodes,
     }];
 }
 
 - (NSDictionary *)handleCaptureScreenWithId:(nullable NSString *)reqId params:(NSDictionary *)params {
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+        return [self errorResponseWithId:reqId code:@"capture_failed" message:@"App is not active."];
+    }
     UIWindowScene *scene = [self activeWindowScene];
-    BOOL includeExcluded = [params[@"includeExcludedWindows"] boolValue];
+    BOOL includeExcluded = params[@"includeExcludedWindows"]
+        ? [params[@"includeExcludedWindows"] boolValue]
+        : [params[@"includeDebugOverlay"] boolValue];
     NSArray<UIWindow *> *windows = [self visibleWindowsInScene:scene includeExcluded:includeExcluded];
     if (windows.count == 0) {
         return [self errorResponseWithId:reqId code:@"capture_failed" message:@"No visible windows."];
     }
     BOOL afterUpdates = params[@"afterScreenUpdates"] ? [params[@"afterScreenUpdates"] boolValue] : YES;
     CGRect bounds = scene ? scene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) {
+        return [self errorResponseWithId:reqId code:@"capture_failed" message:@"Invalid scene bounds."];
+    }
     CGFloat scale = scene ? scene.screen.scale : UIScreen.mainScreen.scale;
 
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
     fmt.scale = scale;
-    fmt.opaque = YES;
+    fmt.opaque = NO;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:bounds.size format:fmt];
     UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        [[UIColor blackColor] setFill];
-        [ctx fillRect:bounds];
+        [[UIColor clearColor] setFill];
+        [ctx fillRect:CGRectMake(0, 0, bounds.size.width, bounds.size.height)];
         for (UIWindow *w in windows) {
+            CGContextSaveGState(ctx.CGContext);
+            CGContextTranslateCTM(ctx.CGContext,
+                                  CGRectGetMinX(w.frame) - CGRectGetMinX(bounds),
+                                  CGRectGetMinY(w.frame) - CGRectGetMinY(bounds));
             [w drawViewHierarchyInRect:w.bounds afterScreenUpdates:afterUpdates];
+            CGContextRestoreGState(ctx.CGContext);
         }
     }];
     NSData *png = UIImagePNGRepresentation(img);
@@ -790,9 +904,9 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
     }
     return [self okResponseWithId:reqId payload:@{
         @"format": @"png",
-        @"width": @((NSInteger)(bounds.size.width * scale)),
-        @"height": @((NSInteger)(bounds.size.height * scale)),
-        @"scale": @(scale),
+        @"width": @(img.size.width),
+        @"height": @(img.size.height),
+        @"scale": @(img.scale),
         @"pngBase64": [png base64EncodedStringWithOptions:0],
     }];
 }
@@ -800,59 +914,93 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
 - (NSDictionary *)handleTapWithId:(nullable NSString *)reqId params:(NSDictionary *)params {
     UIWindowScene *scene = [self activeWindowScene];
     NSArray<UIWindow *> *windows = [self visibleWindowsInScene:scene includeExcluded:NO];
-    UIView *target = [self hitViewAtParams:params inScene:scene windows:windows] ?: [self findViewMatchingParams:params inWindows:windows];
+    CGPoint scenePoint = CGPointZero;
+    BOOL hasCoords = ([params[@"x"] isKindOfClass:[NSNumber class]] && [params[@"y"] isKindOfClass:[NSNumber class]]);
+    UIView *target = hasCoords
+        ? [self hitViewAtParams:params inScene:scene windows:windows outScenePoint:&scenePoint]
+        : [self findViewMatchingParams:params inWindows:windows];
     if (!target) {
         return [self errorResponseWithId:reqId code:@"tap_failed" message:@"No matching view found."];
     }
+    if (!hasCoords) {
+        scenePoint = [self scenePointForView:target window:target.window];
+    }
+    NSDictionary *ptDict = [self pointDict:scenePoint];
+
     UIView *cur = target;
     while (cur) {
         if ([cur isKindOfClass:[UISwitch class]] && ((UISwitch *)cur).enabled) {
             UISwitch *sw = (UISwitch *)cur;
             [sw setOn:!sw.isOn animated:NO];
             [sw sendActionsForControlEvents:UIControlEventValueChanged];
-            return [self okResponseWithId:reqId payload:@{@"action": @"UISwitchValueChanged", @"on": @(sw.isOn), @"target": [self viewSummary:cur window:cur.window]}];
+            return [self okResponseWithId:reqId payload:@{
+                @"action": @"UISwitchValueChanged",
+                @"on": @(sw.isOn),
+                @"target": [self viewSummary:cur window:cur.window],
+                @"point": ptDict,
+            }];
         }
         if ([cur isKindOfClass:[UIControl class]] && ((UIControl *)cur).enabled) {
-            [(UIControl *)cur sendActionsForControlEvents:UIControlEventTouchUpInside];
-            return [self okResponseWithId:reqId payload:@{@"action": @"UIControlTouchUpInside", @"target": [self viewSummary:cur window:cur.window]}];
+            UIControl *ctrl = (UIControl *)cur;
+            NSUInteger directCount = [self triggerRegisteredActionsOnControl:ctrl];
+            if (directCount > 0) {
+                return [self okResponseWithId:reqId payload:@{
+                    @"action": [NSString stringWithFormat:@"control.directActions(%lu)", (unsigned long)directCount],
+                    @"target": [self viewSummary:ctrl window:ctrl.window],
+                    @"point": ptDict,
+                }];
+            }
+            [ctrl sendActionsForControlEvents:UIControlEventTouchDown];
+            [ctrl sendActionsForControlEvents:UIControlEventTouchUpInside];
+            [ctrl sendActionsForControlEvents:UIControlEventPrimaryActionTriggered];
+            [ctrl sendActionsForControlEvents:UIControlEventValueChanged];
+            return [self okResponseWithId:reqId payload:@{
+                @"action": @"control.sendActions",
+                @"target": [self viewSummary:ctrl window:ctrl.window],
+                @"point": ptDict,
+            }];
         }
-        if ([cur isKindOfClass:[UITableViewCell class]]) {
-            UITableViewCell *cell = (UITableViewCell *)cur;
-            UIView *tvCandidate = cell.superview;
-            while (tvCandidate && ![tvCandidate isKindOfClass:[UITableView class]]) {
-                tvCandidate = tvCandidate.superview;
-            }
-            if ([tvCandidate isKindOfClass:[UITableView class]]) {
-                UITableView *tv = (UITableView *)tvCandidate;
-                NSIndexPath *ip = [tv indexPathForCell:cell];
-                if (ip && tv.delegate && [tv.delegate respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]) {
-                    [tv selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
-                    [tv.delegate tableView:tv didSelectRowAtIndexPath:ip];
-                    return [self okResponseWithId:reqId payload:@{@"action": @"tableView.didSelectRow", @"target": [self viewSummary:cell window:cell.window]}];
-                }
-            }
-        }
-        if ([cur isKindOfClass:[UICollectionViewCell class]]) {
-            UICollectionViewCell *cell = (UICollectionViewCell *)cur;
-            UIView *cvCandidate = cell.superview;
-            while (cvCandidate && ![cvCandidate isKindOfClass:[UICollectionView class]]) {
-                cvCandidate = cvCandidate.superview;
-            }
-            if ([cvCandidate isKindOfClass:[UICollectionView class]]) {
-                UICollectionView *cv = (UICollectionView *)cvCandidate;
-                NSIndexPath *ip = [cv indexPathForCell:cell];
-                if (ip && cv.delegate && [cv.delegate respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)]) {
-                    [cv selectItemAtIndexPath:ip animated:NO scrollPosition:UICollectionViewScrollPositionNone];
-                    [cv.delegate collectionView:cv didSelectItemAtIndexPath:ip];
-                    return [self okResponseWithId:reqId payload:@{@"action": @"collectionView.didSelectItem", @"target": [self viewSummary:cell window:cell.window]}];
-                }
+        if ([cur isKindOfClass:[UITableView class]]) {
+            UITableView *tv = (UITableView *)cur;
+            CGPoint winPt = CGPointMake(scenePoint.x - CGRectGetMinX(tv.window.frame), scenePoint.y - CGRectGetMinY(tv.window.frame));
+            CGPoint tvPt = tv.window ? [tv.window convertPoint:winPt toView:tv] : CGPointZero;
+            NSIndexPath *ip = [tv indexPathForRowAtPoint:tvPt];
+            if (ip && tv.delegate && [tv.delegate respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]) {
+                [tv selectRowAtIndexPath:ip animated:NO scrollPosition:UITableViewScrollPositionNone];
+                [tv.delegate tableView:tv didSelectRowAtIndexPath:ip];
+                return [self okResponseWithId:reqId payload:@{
+                    @"action": @"tableView.didSelectRow",
+                    @"target": [self viewSummary:target window:target.window],
+                    @"point": ptDict,
+                }];
             }
         }
-        if ([cur isKindOfClass:[UITextField class]] || [cur isKindOfClass:[UITextView class]]) {
-            [cur becomeFirstResponder];
-            return [self okResponseWithId:reqId payload:@{@"action": @"becomeFirstResponder", @"target": [self viewSummary:cur window:cur.window]}];
+        if ([cur isKindOfClass:[UICollectionView class]]) {
+            UICollectionView *cv = (UICollectionView *)cur;
+            CGPoint winPt = CGPointMake(scenePoint.x - CGRectGetMinX(cv.window.frame), scenePoint.y - CGRectGetMinY(cv.window.frame));
+            CGPoint cvPt = cv.window ? [cv.window convertPoint:winPt toView:cv] : CGPointZero;
+            NSIndexPath *ip = [cv indexPathForItemAtPoint:cvPt];
+            if (ip && cv.delegate && [cv.delegate respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)]) {
+                [cv selectItemAtIndexPath:ip animated:NO scrollPosition:UICollectionViewScrollPositionNone];
+                [cv.delegate collectionView:cv didSelectItemAtIndexPath:ip];
+                return [self okResponseWithId:reqId payload:@{
+                    @"action": @"collectionView.didSelectItem",
+                    @"target": [self viewSummary:target window:target.window],
+                    @"point": ptDict,
+                }];
+            }
         }
         cur = cur.superview;
+    }
+
+    UIView *editable = [self findEditableViewFrom:target];
+    if (editable) {
+        [editable becomeFirstResponder];
+        return [self okResponseWithId:reqId payload:@{
+            @"action": @"becomeFirstResponder",
+            @"target": [self viewSummary:editable window:editable.window],
+            @"point": ptDict,
+        }];
     }
     return [self errorResponseWithId:reqId code:@"tap_failed" message:@"Matched view has no activatable UIKit control or cell ancestor."];
 }
@@ -866,7 +1014,7 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
     CGFloat overshoot = [params[@"overshoot"] isKindOfClass:[NSNumber class]] ? MAX(0.0, [params[@"overshoot"] doubleValue]) : 0.0;
     BOOL endDragging = [params[@"endDragging"] boolValue];
 
-    UIView *seed = [self hitViewAtParams:params inScene:scene windows:windows] ?: [self findViewMatchingParams:params inWindows:windows];
+    UIView *seed = [self hitViewAtParams:params inScene:scene windows:windows outScenePoint:NULL] ?: [self findViewMatchingParams:params inWindows:windows];
     UIScrollView *sv = seed ? [self ancestorScrollViewOf:seed] : [self primaryScrollViewInWindows:windows direction:direction];
     if (!sv) {
         return [self errorResponseWithId:reqId code:@"scroll_failed" message:@"No visible scrollable UIScrollView found."];
@@ -904,45 +1052,67 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
         @"direction": direction,
         @"amount": @(amount),
         @"animated": @(animated),
-        @"before": @{@"x": @(before.x), @"y": @(before.y)},
-        @"after": @{@"x": @(target.x), @"y": @(target.y)},
+        @"before": [self pointDict:before],
+        @"after": [self pointDict:target],
         @"maximum": @{@"x": @(maxX), @"y": @(maxY)},
     }];
 }
 
 - (NSDictionary *)handleSetTextWithId:(nullable NSString *)reqId params:(NSDictionary *)params {
     NSString *text = [params[@"text"] isKindOfClass:[NSString class]] ? params[@"text"] : nil;
-    if (!text) {
+    if (!text.length) {
         return [self errorResponseWithId:reqId code:@"set_text_failed" message:@"Missing text."];
     }
     UIWindowScene *scene = [self activeWindowScene];
     NSArray<UIWindow *> *windows = [self visibleWindowsInScene:scene includeExcluded:NO];
-    UIView *target = [self findViewMatchingParams:params inWindows:windows];
-    if (!target) {
-        for (UIWindow *w in windows.reverseObjectEnumerator) {
-            UIView *responder = [self findFirstResponderInView:w];
-            if (responder) {
-                target = responder;
-                break;
-            }
+    UIView *firstResponder = nil;
+    for (UIWindow *w in windows.reverseObjectEnumerator) {
+        UIView *responder = [self findFirstResponderInView:w];
+        if (responder) {
+            firstResponder = responder;
+            break;
         }
     }
-    if ([target isKindOfClass:[UITextField class]]) {
-        UITextField *tf = (UITextField *)target;
+
+    NSString *qId = [params[@"identifier"] isKindOfClass:[NSString class]] ? params[@"identifier"] : nil;
+    UIView *matched = (qId.length ? [self findViewWithIdentifier:qId inWindows:windows] : nil)
+        ?: [self findViewMatchingParams:params inWindows:windows];
+    UIView *target = matched ?: firstResponder;
+    UIView *editable = [self findEditableViewFrom:target];
+
+    if ([editable isKindOfClass:[UITextField class]]) {
+        UITextField *tf = (UITextField *)editable;
         tf.text = text;
         [tf sendActionsForControlEvents:UIControlEventEditingChanged];
-        return [self okResponseWithId:reqId payload:@{@"target": [self viewSummary:tf window:tf.window]}];
+        return [self okResponseWithId:reqId payload:@{
+            @"target": [self viewSummary:tf window:tf.window],
+            @"textLength": @(text.length),
+        }];
     }
-    if ([target isKindOfClass:[UITextView class]]) {
-        UITextView *tv = (UITextView *)target;
+    if ([editable isKindOfClass:[UITextView class]]) {
+        UITextView *tv = (UITextView *)editable;
         tv.text = text;
+        [[NSNotificationCenter defaultCenter] postNotificationName:UITextViewTextDidChangeNotification object:tv];
         if (tv.delegate && [tv.delegate respondsToSelector:@selector(textViewDidChange:)]) {
             [tv.delegate textViewDidChange:tv];
         }
-        [[NSNotificationCenter defaultCenter] postNotificationName:UITextViewTextDidChangeNotification object:tv];
-        return [self okResponseWithId:reqId payload:@{@"target": [self viewSummary:tv window:tv.window]}];
+        return [self okResponseWithId:reqId payload:@{
+            @"target": [self viewSummary:tv window:tv.window],
+            @"textLength": @(text.length),
+        }];
     }
-    return [self errorResponseWithId:reqId code:@"set_text_failed" message:@"No matching UITextField/UITextView found."];
+    if (target && [target conformsToProtocol:@protocol(UIKeyInput)]) {
+        if (!target.isFirstResponder) {
+            [target becomeFirstResponder];
+        }
+        [(id<UIKeyInput>)target insertText:text];
+        return [self okResponseWithId:reqId payload:@{
+            @"target": [self viewSummary:target window:target.window],
+            @"textLength": @(text.length),
+            @"action": @"UIKeyInput.insertText",
+        }];
+    }
+    return [self errorResponseWithId:reqId code:@"set_text_failed" message:@"No matching text input was found."];
 }
 
 - (NSDictionary *)handleAutoScrollWithId:(nullable NSString *)reqId params:(NSDictionary *)params {
@@ -964,7 +1134,7 @@ static NSSet<NSString *> *IDCBuiltInCommands(void) {
 
         UIWindowScene *scene = [self activeWindowScene];
         NSArray<UIWindow *> *windows = [self visibleWindowsInScene:scene includeExcluded:NO];
-        UIView *seed = [self hitViewAtParams:params inScene:scene windows:windows] ?: [self findViewMatchingParams:params inWindows:windows];
+        UIView *seed = [self hitViewAtParams:params inScene:scene windows:windows outScenePoint:NULL] ?: [self findViewMatchingParams:params inWindows:windows];
         UIScrollView *sv = seed ? [self ancestorScrollViewOf:seed] : [self primaryScrollViewInWindows:windows direction:direction];
         if (!sv) {
             startError = [self errorResponseWithId:reqId code:@"auto_scroll_failed" message:@"No visible scrollable UIScrollView found."];
