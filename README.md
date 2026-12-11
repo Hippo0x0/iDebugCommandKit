@@ -73,12 +73,64 @@ Use a Debug-only dependency in the host app's `Podfile`:
 
 ```ruby
 target 'MyApp' do
-  pod 'iDebugCommandKit', :path => '../iDebugCommandKit', :configurations => ['Debug']
+  # Swift (default subspec)
+  pod 'iDebugCommandKit', :git => 'https://github.com/Hippo0x0/iDebugCommandKit.git', :configurations => ['Debug']
+
+  # Pure Objective-C (zero Swift dependency)
+  # pod 'iDebugCommandKit/ObjC', :git => 'https://github.com/Hippo0x0/iDebugCommandKit.git', :configurations => ['Debug']
 end
 ```
 
-After publishing the podspec, replace `:path` with a version requirement. The
+For local development, replace `:git` with `:path => '../iDebugCommandKit'`. The
 `#if DEBUG` guards remain required even when the pod is configuration-scoped.
+
+## Objective-C (`iDebugCommandKit/ObjC` / `iDebugCommandKitObjC`)
+
+For pure Objective-C or mixed CocoaPods apps that prefer zero Swift runtime or
+bridging overhead, integrate the `ObjC` subspec (or the `iDebugCommandKitObjC`
+SwiftPM library):
+
+```objc
+#if DEBUG
+#import <iDebugCommandKit/IDCDebugCommandServer.h>
+
+// In -application:didFinishLaunchingWithOptions:
+IDCDebugCommandServer *server = [[IDCDebugCommandServer alloc] initWithPort:47666
+                                                                      token:@"my-app-debug"
+                                                             excludedWindow:^BOOL(UIWindow *window) {
+    return [window isKindOfClass:NSClassFromString(@"MyDebugOverlayWindow")];
+}];
+
+[server registerCommand:@"resetFixtures"
+                handler:^NSDictionary<NSString *, id> * _Nullable(
+                    IDCDebugCommandContext *context,
+                    NSDictionary<NSString *, id> *params,
+                    NSError * _Nullable __autoreleasing *error) {
+    return @{ @"windowCount": @(context.windows.count) };
+}];
+
+[server start];
+#endif
+```
+
+Or use the shared instance (configurable via `IDEBUG_COMMAND_PORT` /
+`IDEBUG_COMMAND_TOKEN` environment variables):
+
+```objc
+#if DEBUG
+[[IDCDebugCommandServer sharedServer] startWithPort:47666 token:@"my-app-debug"];
+#endif
+```
+
+The Objective-C server is wire-compatible with `tools/debug-command` and also
+provides:
+
+- `autoScroll`: `CADisplayLink`-driven smooth scrolling (`direction`: `down` /
+  `up` / `both`, `duration`, `speed`, `wait`) for repeatable scroll/hitch
+  benchmarks.
+- `scroll` options `overshoot` and `endDragging` for triggering bounce /
+  pull-to-load-more delegates.
+- `UISwitch` toggling in `tap`.
 
 ## App-defined commands
 
