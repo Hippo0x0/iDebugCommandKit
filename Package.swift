@@ -10,6 +10,10 @@ let package = Package(
         .library(
             name: "iDebugCommandKit",
             targets: ["iDebugCommandKit"]
+        ),
+        .library(
+            name: "iDebugCommandKitObjC",
+            targets: ["iDebugCommandKitObjC"]
         )
     ],
     targets: [
@@ -17,6 +21,13 @@ let package = Package(
             name: "iDebugCommandKit",
             swiftSettings: [
                 .define("I_DEBUG_COMMAND_KIT", .when(configuration: .debug))
+            ]
+        ),
+        .target(
+            name: "iDebugCommandKitObjC",
+            publicHeadersPath: "include",
+            cSettings: [
+                .define("I_DEBUG_COMMAND_KIT", to: "1", .when(configuration: .debug))
             ]
         )
     ]
