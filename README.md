@@ -7,12 +7,12 @@ surface.
 
 ## Compatibility
 
-- Swift 5.7 or later (Xcode 14 or later)
+- Swift 5.7 or later (Xcode 14 or later), or pure Objective-C via `iDebugCommandKit/ObjC` / `iDebugCommandKitObjC` (zero Swift dependency)
 - iOS 13 or later
 
-The package keeps its custom-command handler `@MainActor`-isolated, so app
-code that reads or drives UIKit remains on the main actor across all supported
-toolchains.
+The Swift server keeps its custom-command handler `@MainActor`-isolated, and the
+Objective-C server dispatches all built-in and custom command handlers onto the
+main thread, so UIKit inspection and interaction always stay main-thread-safe.
 
 The built-in commands are:
 
@@ -29,10 +29,11 @@ workflows.
 ## Debug-only guarantee
 
 Every Swift declaration and implementation in this package is wrapped in
-`#if I_DEBUG_COMMAND_KIT && canImport(UIKit)`. The package explicitly defines
-`I_DEBUG_COMMAND_KIT` for SwiftPM Debug builds and its podspec defines it only
-for CocoaPods Debug builds; its Release product contains no server
-implementation or public API.
+`#if I_DEBUG_COMMAND_KIT && canImport(UIKit)`, and every Objective-C declaration
+and implementation is wrapped in `#if defined(DEBUG) || defined(I_DEBUG_COMMAND_KIT)`.
+The package explicitly defines `I_DEBUG_COMMAND_KIT` for SwiftPM Debug builds
+and its podspec defines it only for CocoaPods Debug builds; its Release product
+contains no server implementation, exported symbols, or public API.
 
 For CocoaPods, integrate the pod only into the app's Debug configuration. This
 ensures it is neither linked nor embedded in Release builds. Keep the app-side
@@ -90,35 +91,48 @@ For pure Objective-C or mixed CocoaPods apps that prefer zero Swift runtime or
 bridging overhead, integrate the `ObjC` subspec (or the `iDebugCommandKitObjC`
 SwiftPM library):
 
+- CocoaPods import: `#import <iDebugCommandKit/IDCDebugCommandServer.h>`
+- SwiftPM import: `@import iDebugCommandKitObjC;` (or `#import "IDCDebugCommandServer.h"`)
+
+Quick start using the built-in singleton `+sharedServer` (defaults to port
+`47666` / token `"icmd-debug"`, overridable via `IDEBUG_COMMAND_PORT` and
+`IDEBUG_COMMAND_TOKEN` environment variables):
+
 ```objc
 #if DEBUG
 #import <iDebugCommandKit/IDCDebugCommandServer.h>
 
 // In -application:didFinishLaunchingWithOptions:
-IDCDebugCommandServer *server = [[IDCDebugCommandServer alloc] initWithPort:47666
-                                                                      token:@"my-app-debug"
-                                                             excludedWindow:^BOOL(UIWindow *window) {
-    return [window isKindOfClass:NSClassFromString(@"MyDebugOverlayWindow")];
-}];
-
-[server registerCommand:@"resetFixtures"
-                handler:^NSDictionary<NSString *, id> * _Nullable(
-                    IDCDebugCommandContext *context,
-                    NSDictionary<NSString *, id> *params,
-                    NSError * _Nullable __autoreleasing *error) {
-    return @{ @"windowCount": @(context.windows.count) };
-}];
-
-[server start];
+[[IDCDebugCommandServer sharedServer] startWithPort:47666 token:@"my-app-debug"];
 #endif
 ```
 
-Or use the shared instance (configurable via `IDEBUG_COMMAND_PORT` /
-`IDEBUG_COMMAND_TOKEN` environment variables):
+To configure an `excludedWindow` filter or register app-defined commands, hold a
+strong reference (e.g. a property on `AppDelegate`) to an instance, or register
+directly on `[IDCDebugCommandServer sharedServer]`:
 
 ```objc
 #if DEBUG
-[[IDCDebugCommandServer sharedServer] startWithPort:47666 token:@"my-app-debug"];
+#import <iDebugCommandKit/IDCDebugCommandServer.h>
+
+// Keep a strong property so ARC does not deallocate the server and stop it:
+// @property (nonatomic, strong) IDCDebugCommandServer *debugServer;
+self.debugServer = [[IDCDebugCommandServer alloc] initWithPort:47666
+                                                         token:@"my-app-debug"
+                                                excludedWindow:^BOOL(UIWindow *window) {
+    return [window isKindOfClass:NSClassFromString(@"MyDebugOverlayWindow")];
+}];
+
+[self.debugServer registerCommand:@"resetFixtures"
+                          handler:^NSDictionary<NSString *, id> * _Nullable(
+                              IDCDebugCommandContext *context,
+                              NSDictionary<NSString *, id> *params,
+                              NSError * _Nullable __autoreleasing *error) {
+    // Return nil and set *error (optionally with IDCDebugCommandErrorCodeKey in userInfo) to fail.
+    return @{ @"windowCount": @(context.windows.count) };
+}];
+
+[self.debugServer start];
 #endif
 ```
 
@@ -167,8 +181,11 @@ tools/debug-command --token my-app-debug ping
 tools/debug-command --token my-app-debug tree --out /tmp/view-tree.json
 tools/debug-command --token my-app-debug capture --out /tmp/app.png
 tools/debug-command --token my-app-debug tap --identifier saveButton
+tools/debug-command --token my-app-debug scroll down --amount 400
 tools/debug-command --token my-app-debug type "Hello" --identifier messageInput
 tools/debug-command --token my-app-debug send resetFixtures --params '{}'
+# Objective-C server: CADisplayLink-driven smooth scroll benchmark
+tools/debug-command --token my-app-debug send autoScroll --params '{"direction":"down","duration":3,"speed":900,"wait":true}'
 ```
 
 The wire format is newline-delimited JSON. Requests contain `id`, `token`,
